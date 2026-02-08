@@ -1,163 +1,124 @@
+#!/usr/bin/env python3
+"""
+bot.py — telegram bot compatible with python-telegram-bot v20+
+Usage:
+  export BOT_TOKEN="123:ABC..."
+  python bot.py
+"""
+
 import os
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
+import logging
+from pathlib import Path
+from datetime import datetime, timezone
+
+from telegram import Update
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
     MessageHandler,
-    CallbackQueryHandler,
-    ConversationHandler,
     ContextTypes,
-    filters
+    filters,
 )
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")  # Railway will use this
+# Configure logging
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
 
-CHANNEL_ID = "@BITSexamBank"
-PROGRAM, BATCH, EXAM_YEAR, COURSE, EXAM_TYPE, TEACHER, CREDITS, PHOTOS = range(8)
+# Read token from environment
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN environment variable is not set")
 
-# Step 1: Choose Department
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    keyboard = [[
-        InlineKeyboardButton("Software", callback_data="Software"),
-        InlineKeyboardButton("ITS", callback_data="ITS"),
-    ]]
+UPLOAD_DIR = Path("uploads")
+UPLOAD_DIR.mkdir(exist_ok=True)
+
+
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Respond to /start"""
+    user = update.effective_user
+    name = user.first_name if user else "there"
     await update.message.reply_text(
-        "Choose the department of the Exam you are sending:",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+        f"Hi {name}. Send a photo of a past exam and I'll save it for the archive.\n"
+        "Make sure you only upload exams that are allowed to be shared."
     )
-    return PROGRAM
 
-# Step 2: Program Choice
-async def program_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    context.user_data["program"] = q.data
-    keyboard = [
-        [InlineKeyboardButton("1st", callback_data="1st"), InlineKeyboardButton("2nd", callback_data="2nd")],
-        [InlineKeyboardButton("3rd", callback_data="3rd"), InlineKeyboardButton("4th", callback_data="4th"), InlineKeyboardButton("5th", callback_data="5th")]
-    ]
-    await q.edit_message_text(
-        "Choose the BATCH Year you are on:",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-    return BATCH
 
-# Step 3: Batch Choice
-async def batch_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    context.user_data["batch"] = q.data
-    await q.edit_message_text("Input the year of the exam you take:")
-    return EXAM_YEAR
-
-# Step 4: Exam Year
-async def exam_year(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["exam_year"] = update.message.text
-    await update.message.reply_text("Input the course name of the exam:")
-    return COURSE
-
-# Step 5: Course Name
-async def course_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["course"] = update.message.text
-    keyboard = [
-        [InlineKeyboardButton("Final Exam", callback_data="Final Exam"),
-         InlineKeyboardButton("Mid Exam", callback_data="Mid Exam"),
-         InlineKeyboardButton("Assignment", callback_data="Assignment")]
-    ]
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Respond to /help"""
     await update.message.reply_text(
-        "Select the type of exam:",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+        "Commands:\n"
+        "/start - Start the bot\n"
+        "/help - Show this message\n\n"
+        "Just send a photo to upload a past exam. Files are stored on the bot host."
     )
-    return EXAM_TYPE
 
-# Step 6: Exam Type
-async def exam_type_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    context.user_data["exam_type"] = q.data
-    await q.edit_message_text("Teacher's name? (if you remember, else type N/A):")
-    return TEACHER
 
-# Step 7: Teacher Name
-async def teacher_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["teacher"] = update.message.text
-    keyboard = [[InlineKeyboardButton("Yes", callback_data="Yes"), InlineKeyboardButton("No", callback_data="No")]]
+async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Save the highest-resolution photo to disk."""
+    if not update.message or not update.message.photo:
+        # This should not normally happen because the handler filters photos,
+        # but guard defensively.
+        return
+
+    try:
+        photo_sizes = update.message.photo
+        largest_photo = photo_sizes[-1]  # highest resolution
+        file = await largest_photo.get_file()
+
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        user_id = update.effective_user.id if update.effective_user else "anon"
+        filename = f"{user_id}_{timestamp}.jpg"
+        save_path = UPLOAD_DIR / filename
+
+        # download_to_drive is async in PTB v20+; provide path as str
+        await file.download_to_drive(str(save_path))
+
+        logger.info("Saved photo from user %s to %s", user_id, save_path)
+        await update.message.reply_text(
+            f"Saved your photo as `{filename}`.\n"
+            "Thanks — make sure this is a past/allowed exam before sharing."
+        )
+    except Exception as e:
+        logger.exception("Failed to save photo: %s", e)
+        await update.message.reply_text("Sorry — I couldn't save that file. Try again.")
+
+
+async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Simple fallback for text messages."""
     await update.message.reply_text(
-        "Do you want credits?",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+        "Send a photo of a past exam to upload it. Use /help for more info."
     )
-    return CREDITS
 
-# Step 8: Credits
-async def credits_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    context.user_data["credits"] = q.data
-    context.user_data["photos"] = []
-    await q.edit_message_text("Send exam photos. Send /done when finished.")
-    return PHOTOS
 
-# Step 9: Collect Photos
-async def collect_photos(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["photos"].append(update.message.photo[-1].file_id)
-    await update.message.reply_text("Photo received. Send more or /done.")
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log errors raised by handlers."""
+    logger.exception("Exception while handling an update: %s", context.error)
 
-# Step 10: Done
-async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    d = context.user_data
-    caption = (
-        f"📝 Exam Submission\n"
-        f"Department: {d['program']}\n"
-        f"Batch Year: {d['batch']}\n"
-        f"Exam Year: {d['exam_year']}\n"
-        f"Course: {d['course']}\n"
-        f"Exam Type: {d['exam_type']}\n"
-        f"Teacher: {d['teacher']}"
-    )
-    if d["credits"] == "Yes":
-        user_info = update.message.from_user.username or update.message.from_user.id
-        caption += f"\nCredits: {user_info}"
 
-    if not d["photos"]:
-        await update.message.reply_text("No photos sent. Submission canceled.")
-        return ConversationHandler.END
-
-    media = [InputMediaPhoto(d["photos"][0], caption=caption)]
-    for p in d["photos"][1:]:
-        media.append(InputMediaPhoto(p))
-
-    await context.bot.send_media_group(CHANNEL_ID, media)
-    await update.message.reply_text("Submitted successfully.")
-    context.user_data.clear()
-    return ConversationHandler.END
-
-# Fallback cancel
-async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.clear()
-    await update.message.reply_text("Submission canceled.")
-    return ConversationHandler.END
-
-# Main
-def main():
+def main() -> None:
+    """Start the bot using Application (PTB v20+)."""
     app = ApplicationBuilder().token(BOT_TOKEN).build()
-    conv = ConversationHandler(
-        entry_points=[CommandHandler("start", start)],
-        states={
-            PROGRAM: [CallbackQueryHandler(program_choice)],
-            BATCH: [CallbackQueryHandler(batch_choice)],
-            EXAM_YEAR: [MessageHandler(filters.TEXT & ~filters.COMMAND, exam_year)],
-            COURSE: [MessageHandler(filters.TEXT & ~filters.COMMAND, course_name)],
-            EXAM_TYPE: [CallbackQueryHandler(exam_type_choice)],
-            TEACHER: [MessageHandler(filters.TEXT & ~filters.COMMAND, teacher_name)],
-            CREDITS: [CallbackQueryHandler(credits_choice)],
-            PHOTOS: [MessageHandler(filters.PHOTO, collect_photos), CommandHandler("done", done)],
-        },
-        fallbacks=[CommandHandler("cancel", cancel)],
-    )
-    app.add_handler(conv)
 
-    # ✅ This replaces Updater completely
-    app.run_polling()
+    # Commands
+    app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(CommandHandler("help", help_command))
+
+    # Photo uploads: use filters.PHOTO
+    app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
+
+    # Fallback text handler
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
+
+    # Error handler
+    app.add_error_handler(error_handler)
+
+    # Start polling (blocking)
+    logger.info("Bot starting (polling)...")
+    app.run_polling(stop_signals=None)  # default signals are fine; override if needed
+
 
 if __name__ == "__main__":
     main()
