@@ -8,6 +8,13 @@ Usage:
 
 import os
 import logging
+logger = logging.getLogger(__name__)
+try:
+    import telegram
+    logger.info("telegram module: %s", telegram.__name__)
+    logger.info("python-telegram-bot version: %s", getattr(telegram, "__version__", "unknown"))
+except Exception as e:
+    logger.exception("Failed to inspect telegram package: %s", e)
 from pathlib import Path
 from datetime import datetime, timezone
 
