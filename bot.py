@@ -1,11 +1,18 @@
 import os
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler, ConversationHandler, ContextTypes, filters
+from telegram.ext import (
+    ApplicationBuilder,
+    CommandHandler,
+    MessageHandler,
+    CallbackQueryHandler,
+    ConversationHandler,
+    ContextTypes,
+    filters
+)
 
-# Use environment variables for cloud deployment
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
-CHANNEL_ID = os.environ.get("CHANNEL_ID")
+BOT_TOKEN = os.getenv("BOT_TOKEN")  # Railway will use this
 
+CHANNEL_ID = "@BITSexamBank"
 PROGRAM, BATCH, EXAM_YEAR, COURSE, EXAM_TYPE, TEACHER, CREDITS, PHOTOS = range(8)
 
 # Step 1: Choose Department
@@ -20,11 +27,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     return PROGRAM
 
+# Step 2: Program Choice
 async def program_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     context.user_data["program"] = q.data
-
     keyboard = [
         [InlineKeyboardButton("1st", callback_data="1st"), InlineKeyboardButton("2nd", callback_data="2nd")],
         [InlineKeyboardButton("3rd", callback_data="3rd"), InlineKeyboardButton("4th", callback_data="4th"), InlineKeyboardButton("5th", callback_data="5th")]
@@ -35,7 +42,7 @@ async def program_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     return BATCH
 
-# Step 2: Batch
+# Step 3: Batch Choice
 async def batch_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
@@ -43,13 +50,13 @@ async def batch_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.edit_message_text("Input the year of the exam you take:")
     return EXAM_YEAR
 
-# Step 3: Exam Year
+# Step 4: Exam Year
 async def exam_year(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["exam_year"] = update.message.text
     await update.message.reply_text("Input the course name of the exam:")
     return COURSE
 
-# Step 4: Course Name
+# Step 5: Course Name
 async def course_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["course"] = update.message.text
     keyboard = [
@@ -63,7 +70,7 @@ async def course_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     return EXAM_TYPE
 
-# Step 5: Exam Type
+# Step 6: Exam Type
 async def exam_type_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
@@ -71,19 +78,17 @@ async def exam_type_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.edit_message_text("Teacher's name? (if you remember, else type N/A):")
     return TEACHER
 
-# Step 6: Teacher Name
+# Step 7: Teacher Name
 async def teacher_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["teacher"] = update.message.text
-    keyboard = [
-        [InlineKeyboardButton("Yes", callback_data="Yes"), InlineKeyboardButton("No", callback_data="No")]
-    ]
+    keyboard = [[InlineKeyboardButton("Yes", callback_data="Yes"), InlineKeyboardButton("No", callback_data="No")]]
     await update.message.reply_text(
         "Do you want credits?",
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
     return CREDITS
 
-# Step 7: Credits
+# Step 8: Credits
 async def credits_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
@@ -92,12 +97,12 @@ async def credits_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.edit_message_text("Send exam photos. Send /done when finished.")
     return PHOTOS
 
-# Step 8: Collect Photos
+# Step 9: Collect Photos
 async def collect_photos(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["photos"].append(update.message.photo[-1].file_id)
     await update.message.reply_text("Photo received. Send more or /done.")
 
-# Step 9: Done — Post to Channel
+# Step 10: Done
 async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     d = context.user_data
     caption = (
@@ -135,7 +140,6 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # Main
 def main():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
-
     conv = ConversationHandler(
         entry_points=[CommandHandler("start", start)],
         states={
@@ -150,8 +154,9 @@ def main():
         },
         fallbacks=[CommandHandler("cancel", cancel)],
     )
-
     app.add_handler(conv)
+
+    # ✅ This replaces Updater completely
     app.run_polling()
 
 if __name__ == "__main__":
