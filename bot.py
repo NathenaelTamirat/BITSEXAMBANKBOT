@@ -215,7 +215,7 @@ def main():
             ],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
-        per_message=True,  # avoids the PTBUserWarning about per_message=False
+        per_message=False,
     )
 
     app.add_handler(conv)
