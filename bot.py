@@ -33,11 +33,29 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ---------- States ----------
-PROGRAM, BATCH, EXAM_YEAR, COURSE, EXAM_TYPE, TEACHER, CREDITS, PHOTOS = range(8)
+(
+    PROGRAM,
+    BATCH,
+    EXAM_YEAR,
+    COURSE,
+    EXAM_TYPE,
+    EXAM_TYPE_OTHER,
+    TEACHER,
+    CREDITS,
+    REMARK_OPTION,
+    REMARK_TEXT,
+    PHOTOS,
+) = range(11)
 
 # ---------- Handlers ----------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.user_data:
+        logger.info(
+            "Restarting submission for user %s: previous progress cleared.",
+            update.message.from_user.id,
+        )
+        context.user_data.clear()
     keyboard = [
         [
             InlineKeyboardButton("Software", callback_data="Software"),
@@ -97,8 +115,12 @@ async def course_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [
             InlineKeyboardButton("Final Exam", callback_data="Final Exam"),
             InlineKeyboardButton("Mid Exam", callback_data="Mid Exam"),
+        ],
+        [
             InlineKeyboardButton("Assignment", callback_data="Assignment"),
-        ]
+            InlineKeyboardButton("Quiz", callback_data="Quiz"),
+            InlineKeyboardButton("Other", callback_data="Other"),
+        ],
     ]
     await update.message.reply_text(
         "Select the type of exam:",
@@ -110,8 +132,25 @@ async def course_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def exam_type_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
+    if q.data == "Other":
+        await q.edit_message_text(
+            "Input the type of exam (up to 1000 characters):"
+        )
+        return EXAM_TYPE_OTHER
     context.user_data["exam_type"] = q.data
     await q.edit_message_text("Teacher's name? (if you remember, else type N/A):")
+    return TEACHER
+
+
+async def exam_type_other(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.strip()
+    if len(text) > 1000:
+        await update.message.reply_text(
+            f"Exam type too long ({len(text)} characters). Maximum is 1000 characters."
+        )
+        return EXAM_TYPE_OTHER
+    context.user_data["exam_type"] = text
+    await update.message.reply_text("Teacher's name? (if you remember, else type N/A):")
     return TEACHER
 
 
@@ -131,8 +170,47 @@ async def credits_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     context.user_data["credits"] = q.data
+    keyboard = [
+        [
+            InlineKeyboardButton("Add Remark", callback_data="add_remark"),
+            InlineKeyboardButton("No Remark", callback_data="no_remark"),
+        ]
+    ]
+    await q.edit_message_text(
+        "Do you want to add a remark?", reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    return REMARK_OPTION
+
+
+async def remark_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if q.data == "add_remark":
+        await q.edit_message_text(
+            "Send your remark (up to 5000 characters), or /skip to continue:"
+        )
+        return REMARK_TEXT
     context.user_data["photos"] = []
     await q.edit_message_text("Send exam photos. Send /done when finished.")
+    return PHOTOS
+
+
+async def remark_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.strip()
+    if len(text) > 5000:
+        await update.message.reply_text(
+            f"Remark too long ({len(text)} characters). Maximum is 5000 characters."
+        )
+        return REMARK_TEXT
+    context.user_data["remark"] = text
+    context.user_data["photos"] = []
+    await update.message.reply_text("Send exam photos. Send /done when finished.")
+    return PHOTOS
+
+
+async def remark_skip(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["photos"] = []
+    await update.message.reply_text("Send exam photos. Send /done when finished.")
     return PHOTOS
 
 
@@ -163,6 +241,16 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
         caption_lines.append(f"Credits: {user_id_or_name}")
     caption = "\n".join(caption_lines)
 
+    # Remark (up to 5000 chars). Telegram captions cap at 1024 chars,
+    # so overlong remarks are posted to the channel as a separate message.
+    remark = d.get("remark", "")
+    remark_separate = False
+    if remark:
+        if len(caption) + len("\nRemark: ") + len(remark) <= 1024:
+            caption += f"\nRemark: {remark}"
+        else:
+            remark_separate = True
+
     photos = d.get("photos", [])
     if not photos:
         await update.message.reply_text("No photos sent. Submission canceled.")
@@ -178,6 +266,10 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         await context.bot.send_media_group(chat_id=CHANNEL_ID, media=media)
+        if remark_separate:
+            await context.bot.send_message(
+                chat_id=CHANNEL_ID, text=f"📝 Remark:\n{remark}"
+            )
         await update.message.reply_text("Submitted successfully.")
         logger.info("Submission posted to channel %s", CHANNEL_ID)
     except Exception as e:
@@ -196,7 +288,7 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------- Main ----------
-def main():
+def build_app():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
 
     conv = ConversationHandler(
@@ -207,8 +299,16 @@ def main():
             EXAM_YEAR: [MessageHandler(filters.TEXT & ~filters.COMMAND, exam_year)],
             COURSE: [MessageHandler(filters.TEXT & ~filters.COMMAND, course_name)],
             EXAM_TYPE: [CallbackQueryHandler(exam_type_choice)],
+            EXAM_TYPE_OTHER: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, exam_type_other)
+            ],
             TEACHER: [MessageHandler(filters.TEXT & ~filters.COMMAND, teacher_name)],
             CREDITS: [CallbackQueryHandler(credits_choice)],
+            REMARK_OPTION: [CallbackQueryHandler(remark_choice)],
+            REMARK_TEXT: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, remark_text),
+                CommandHandler("skip", remark_skip),
+            ],
             PHOTOS: [
                 MessageHandler(filters.PHOTO, collect_photos),
                 CommandHandler("done", done),
@@ -216,12 +316,16 @@ def main():
         },
         fallbacks=[CommandHandler("cancel", cancel)],
         per_message=False,
+        allow_reentry=True,
     )
 
     app.add_handler(conv)
+    return app
 
+
+def main():
     logger.info("Bot starting polling.")
-    app.run_polling()
+    build_app().run_polling()
 
 
 if __name__ == "__main__":
