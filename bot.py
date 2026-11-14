@@ -1,6 +1,8 @@
 # bot.py
 import os
 import logging
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
 from telegram import (
     Update,
     InlineKeyboardButton,
@@ -323,7 +325,44 @@ def build_app():
     return app
 
 
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        # Silence HTTP access logs to keep log output clean
+        pass
+
+
+def start_health_check_server():
+    port_str = os.getenv("PORT", "8080")
+    try:
+        port = int(port_str)
+    except ValueError:
+        port = 8080
+
+    def serve():
+        try:
+            server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+            logger.info(f"Health check server listening on 0.0.0.0:{port}")
+            server.serve_forever()
+        except Exception as e:
+            logger.warning(f"Health check server error: {e}")
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+
 def main():
+    start_health_check_server()
     logger.info("Bot starting polling.")
     build_app().run_polling()
 
