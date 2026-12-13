@@ -2,6 +2,8 @@
 import os
 import logging
 import threading
+import time
+import urllib.request
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from telegram import (
     Update,
@@ -32,7 +34,22 @@ if not CHANNEL_ID:
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO
 )
+# httpx logs full request URLs at INFO, and those contain the bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
+
+# ---------- Limits ----------
+# Course + exam type + teacher must fit in Telegram's 1024-character caption.
+MAX_FIELD = 200
+# Telegram messages stop at 4096 characters; leave room for the heading.
+MAX_REMARK = 4000
+MAX_CAPTION = 1024
+ALBUM_SIZE = 10  # Telegram's maximum per album
+MAX_PHOTOS = 30
+
+# Only used when KEEP_ALIVE_URL is set. Ethio Deploy's free web services
+# sleep after 30 minutes without traffic, so ping well inside that.
+KEEP_ALIVE_SECONDS = 20 * 60
 
 # ---------- States ----------
 (
@@ -49,6 +66,33 @@ logger = logging.getLogger(__name__)
     PHOTOS,
 ) = range(11)
 
+# ---------- Helpers ----------
+
+def tg_len(text):
+    """Length as Telegram counts it (UTF-16 units, so most emoji count as 2)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def button(step, value):
+    """Button tagged with its question, so stale or double taps can't answer another."""
+    return InlineKeyboardButton(value, callback_data=f"{step}:{value}")
+
+
+def choice(q):
+    return q.data.split(":", 1)[1]
+
+
+async def read_field(update, label):
+    """Return the stripped text, or None (after telling the user) if it is too long."""
+    text = update.message.text.strip()
+    if tg_len(text) > MAX_FIELD:
+        await update.message.reply_text(
+            f"{label} is too long. Maximum is {MAX_FIELD} characters. Please try again:"
+        )
+        return None
+    return text
+
+
 # ---------- Handlers ----------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -60,8 +104,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.clear()
     keyboard = [
         [
-            InlineKeyboardButton("Software", callback_data="Software"),
-            InlineKeyboardButton("ITS", callback_data="ITS"),
+            button("program", "Software"),
+            button("program", "ITS"),
         ]
     ]
     await update.message.reply_text(
@@ -74,16 +118,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def program_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
-    context.user_data["program"] = q.data
+    context.user_data["program"] = choice(q)
     keyboard = [
         [
-            InlineKeyboardButton("1st", callback_data="1st"),
-            InlineKeyboardButton("2nd", callback_data="2nd"),
+            button("batch", "1st"),
+            button("batch", "2nd"),
         ],
         [
-            InlineKeyboardButton("3rd", callback_data="3rd"),
-            InlineKeyboardButton("4th", callback_data="4th"),
-            InlineKeyboardButton("5th", callback_data="5th"),
+            button("batch", "3rd"),
+            button("batch", "4th"),
+            button("batch", "5th"),
         ],
     ]
     await q.edit_message_text(
@@ -95,7 +139,7 @@ async def program_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def batch_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
-    context.user_data["batch"] = q.data
+    context.user_data["batch"] = choice(q)
     await q.edit_message_text("Input the year of the exam you take (e.g. 2024):")
     return EXAM_YEAR
 
@@ -112,16 +156,19 @@ async def exam_year(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def course_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["course"] = update.message.text.strip()
+    text = await read_field(update, "Course name")
+    if text is None:
+        return COURSE
+    context.user_data["course"] = text
     keyboard = [
         [
-            InlineKeyboardButton("Final Exam", callback_data="Final Exam"),
-            InlineKeyboardButton("Mid Exam", callback_data="Mid Exam"),
+            button("type", "Final Exam"),
+            button("type", "Mid Exam"),
         ],
         [
-            InlineKeyboardButton("Assignment", callback_data="Assignment"),
-            InlineKeyboardButton("Quiz", callback_data="Quiz"),
-            InlineKeyboardButton("Other", callback_data="Other"),
+            button("type", "Assignment"),
+            button("type", "Quiz"),
+            button("type", "Other"),
         ],
     ]
     await update.message.reply_text(
@@ -134,22 +181,19 @@ async def course_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def exam_type_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
-    if q.data == "Other":
+    if choice(q) == "Other":
         await q.edit_message_text(
-            "Input the type of exam (up to 1000 characters):"
+            f"Input the type of exam (up to {MAX_FIELD} characters):"
         )
         return EXAM_TYPE_OTHER
-    context.user_data["exam_type"] = q.data
+    context.user_data["exam_type"] = choice(q)
     await q.edit_message_text("Teacher's name? (if you remember, else type N/A):")
     return TEACHER
 
 
 async def exam_type_other(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text.strip()
-    if len(text) > 1000:
-        await update.message.reply_text(
-            f"Exam type too long ({len(text)} characters). Maximum is 1000 characters."
-        )
+    text = await read_field(update, "Exam type")
+    if text is None:
         return EXAM_TYPE_OTHER
     context.user_data["exam_type"] = text
     await update.message.reply_text("Teacher's name? (if you remember, else type N/A):")
@@ -157,9 +201,12 @@ async def exam_type_other(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def teacher_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["teacher"] = update.message.text.strip()
+    text = await read_field(update, "Teacher's name")
+    if text is None:
+        return TEACHER
+    context.user_data["teacher"] = text
     keyboard = [
-        [InlineKeyboardButton("Yes", callback_data="Yes"), InlineKeyboardButton("No", callback_data="No")]
+        [button("credits", "Yes"), button("credits", "No")]
     ]
     await update.message.reply_text(
         "Do you want credits?",
@@ -171,11 +218,11 @@ async def teacher_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def credits_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
-    context.user_data["credits"] = q.data
+    context.user_data["credits"] = choice(q)
     keyboard = [
         [
-            InlineKeyboardButton("Add Remark", callback_data="add_remark"),
-            InlineKeyboardButton("No Remark", callback_data="no_remark"),
+            button("remark", "Add Remark"),
+            button("remark", "No Remark"),
         ]
     ]
     await q.edit_message_text(
@@ -187,9 +234,9 @@ async def credits_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def remark_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
-    if q.data == "add_remark":
+    if choice(q) == "Add Remark":
         await q.edit_message_text(
-            "Send your remark (up to 5000 characters), or /skip to continue:"
+            f"Send your remark (up to {MAX_REMARK} characters), or /skip to continue:"
         )
         return REMARK_TEXT
     context.user_data["photos"] = []
@@ -199,9 +246,9 @@ async def remark_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def remark_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
-    if len(text) > 5000:
+    if tg_len(text) > MAX_REMARK:
         await update.message.reply_text(
-            f"Remark too long ({len(text)} characters). Maximum is 5000 characters."
+            f"Remark too long. Maximum is {MAX_REMARK} characters. Please try again, or /skip:"
         )
         return REMARK_TEXT
     context.user_data["remark"] = text
@@ -217,12 +264,29 @@ async def remark_skip(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def collect_photos(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message.photo:
-        await update.message.reply_text("Please send a photo file (image).")
+    d = context.user_data
+    photos = d.setdefault("photos", [])
+    if len(photos) >= MAX_PHOTOS:
+        await update.message.reply_text(
+            f"Maximum is {MAX_PHOTOS} photos, so this one was not added. "
+            "Send /done to submit, then /start again for the rest."
+        )
         return PHOTOS
     # store highest-resolution file_id
-    context.user_data.setdefault("photos", []).append(update.message.photo[-1].file_id)
-    await update.message.reply_text("Photo received. Send more or /done.")
+    photos.append(update.message.photo[-1].file_id)
+    # An album arrives as one message per photo; reply only once per album.
+    album = update.message.media_group_id
+    if album is None or album != d.get("last_album"):
+        await update.message.reply_text("Photo received. Send more or /done.")
+    d["last_album"] = album
+    return PHOTOS
+
+
+async def not_a_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Please send it as a photo, not as a file or text. Send /done when finished."
+    )
+    return PHOTOS
 
 
 async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -243,43 +307,53 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
         caption_lines.append(f"Credits: {user_id_or_name}")
     caption = "\n".join(caption_lines)
 
-    # Remark (up to 5000 chars). Telegram captions cap at 1024 chars,
+    # Telegram captions cap at 1024 chars,
     # so overlong remarks are posted to the channel as a separate message.
     remark = d.get("remark", "")
     remark_separate = False
     if remark:
-        if len(caption) + len("\nRemark: ") + len(remark) <= 1024:
+        if tg_len(f"{caption}\nRemark: {remark}") <= MAX_CAPTION:
             caption += f"\nRemark: {remark}"
         else:
             remark_separate = True
 
     photos = d.get("photos", [])
     if not photos:
-        await update.message.reply_text("No photos sent. Submission canceled.")
-        context.user_data.clear()
-        return ConversationHandler.END
+        await update.message.reply_text(
+            "No photos yet. Send at least one, or /cancel to stop."
+        )
+        return PHOTOS
 
-    # prepare media group (Telegram allows up to 10)
-    media = []
-    # first photo carries the caption
-    media.append(InputMediaPhoto(media=photos[0], caption=caption))
-    for fid in photos[1:10]:
-        media.append(InputMediaPhoto(media=fid))
-
+    # Progress is saved after each post, so retrying /done after a failure
+    # continues where it stopped instead of posting duplicates.
     try:
-        await context.bot.send_media_group(chat_id=CHANNEL_ID, media=media)
+        while d.get("photos_sent", 0) < len(photos):
+            sent = d.get("photos_sent", 0)
+            batch = photos[sent : sent + ALBUM_SIZE]
+            # the very first photo carries the caption
+            text = caption if sent == 0 else None
+            if len(batch) == 1:  # albums need at least 2 items
+                await context.bot.send_photo(CHANNEL_ID, batch[0], caption=text)
+            else:
+                media = [InputMediaPhoto(batch[0], caption=text)]
+                media += [InputMediaPhoto(fid) for fid in batch[1:]]
+                await context.bot.send_media_group(chat_id=CHANNEL_ID, media=media)
+            d["photos_sent"] = sent + len(batch)
         if remark_separate:
             await context.bot.send_message(
                 chat_id=CHANNEL_ID, text=f"📝 Remark:\n{remark}"
             )
-        await update.message.reply_text("Submitted successfully.")
-        logger.info("Submission posted to channel %s", CHANNEL_ID)
     except Exception as e:
         logger.exception("Failed to post submission to channel: %s", e)
-        await update.message.reply_text("Failed to post to channel. Contact admin.")
-    finally:
-        context.user_data.clear()
+        await update.message.reply_text(
+            "Failed to post to the channel. Your submission is saved: wait a minute "
+            "and send /done to retry, or /cancel. If it keeps failing, contact admin."
+        )
+        return PHOTOS
 
+    context.user_data.clear()
+    logger.info("Submission posted to channel %s", CHANNEL_ID)
+    await update.message.reply_text("Submitted successfully. Send /start to add another.")
     return ConversationHandler.END
 
 
@@ -289,6 +363,21 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 
+async def stale_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer("That button is no longer active.")
+
+
+async def unexpected(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Send /start to submit an exam. If you already started, answer the last "
+        "question (tap a button if it has them), or send /cancel to stop."
+    )
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logger.error("Unhandled error", exc_info=context.error)
+
+
 # ---------- Main ----------
 def build_app():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
@@ -296,17 +385,17 @@ def build_app():
     conv = ConversationHandler(
         entry_points=[CommandHandler("start", start)],
         states={
-            PROGRAM: [CallbackQueryHandler(program_choice)],
-            BATCH: [CallbackQueryHandler(batch_choice)],
+            PROGRAM: [CallbackQueryHandler(program_choice, pattern="^program:")],
+            BATCH: [CallbackQueryHandler(batch_choice, pattern="^batch:")],
             EXAM_YEAR: [MessageHandler(filters.TEXT & ~filters.COMMAND, exam_year)],
             COURSE: [MessageHandler(filters.TEXT & ~filters.COMMAND, course_name)],
-            EXAM_TYPE: [CallbackQueryHandler(exam_type_choice)],
+            EXAM_TYPE: [CallbackQueryHandler(exam_type_choice, pattern="^type:")],
             EXAM_TYPE_OTHER: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, exam_type_other)
             ],
             TEACHER: [MessageHandler(filters.TEXT & ~filters.COMMAND, teacher_name)],
-            CREDITS: [CallbackQueryHandler(credits_choice)],
-            REMARK_OPTION: [CallbackQueryHandler(remark_choice)],
+            CREDITS: [CallbackQueryHandler(credits_choice, pattern="^credits:")],
+            REMARK_OPTION: [CallbackQueryHandler(remark_choice, pattern="^remark:")],
             REMARK_TEXT: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, remark_text),
                 CommandHandler("skip", remark_skip),
@@ -314,6 +403,7 @@ def build_app():
             PHOTOS: [
                 MessageHandler(filters.PHOTO, collect_photos),
                 CommandHandler("done", done),
+                MessageHandler(~filters.PHOTO & ~filters.COMMAND, not_a_photo),
             ],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
@@ -322,6 +412,10 @@ def build_app():
     )
 
     app.add_handler(conv)
+    # Anything the conversation didn't accept ends up here.
+    app.add_handler(CallbackQueryHandler(stale_button))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE, unexpected))
+    app.add_error_handler(on_error)
     return app
 
 
@@ -361,10 +455,39 @@ def start_health_check_server():
     thread.start()
 
 
+def start_keep_alive():
+    """Ping our own public URL so a sleeping-type web service stays awake.
+
+    Not needed when deployed as a Background Worker: leave KEEP_ALIVE_URL unset.
+    """
+    url = os.getenv("KEEP_ALIVE_URL")
+    if not url:
+        return
+
+    def ping():
+        request = urllib.request.Request(url, headers={"User-Agent": "keep-alive"})
+        while True:
+            time.sleep(KEEP_ALIVE_SECONDS)
+            try:
+                with urllib.request.urlopen(request, timeout=60):
+                    pass
+            except Exception as e:
+                logger.warning("Keep-alive ping failed: %s", e)
+
+    threading.Thread(target=ping, daemon=True).start()
+    logger.info("Keep-alive ping every %s seconds", KEEP_ALIVE_SECONDS)
+
+
 def main():
     start_health_check_server()
+    start_keep_alive()
     logger.info("Bot starting polling.")
-    build_app().run_polling()
+    build_app().run_polling(
+        timeout=50,  # long polls: far fewer requests while idle
+        bootstrap_retries=-1,  # keep trying if the network is down at startup
+        # skips edited messages, which the handlers can't process
+        allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY],
+    )
 
 
 if __name__ == "__main__":
