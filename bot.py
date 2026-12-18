@@ -12,6 +12,7 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
+    InputMediaDocument,
 )
 from telegram.ext import (
     ApplicationBuilder,
@@ -26,7 +27,9 @@ from telegram.ext import (
 
 # ---------- Config (read from env) ----------
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-CHANNEL_ID = os.getenv("CHANNEL_ID")  # e.g. @BITSexamBank
+CHANNEL_ID = os.getenv("CHANNEL_ID")  # exams, e.g. @BITSexamBank
+# Study materials go here. The bot must be an admin of both channels.
+SOURCE_CHANNEL_ID = os.getenv("SOURCE_CHANNEL_ID", "@BITSSOURCE")
 # Who gets a private message for every submission. Bots can't message a
 # username, only a chat ID: set ADMIN_CHAT_ID (send /myid to the bot to get it),
 # or the bot learns it when ADMIN_USERNAME sends it any message.
@@ -47,35 +50,46 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 # ---------- Limits ----------
-# Course + exam type + teacher must fit in Telegram's 1024-character caption.
+# Course + type + teacher must fit in Telegram's 1024-character caption.
 MAX_FIELD = 200
 MAX_SECTION = 20
-COMMON_COURSE = "Common Course"
 # Telegram messages stop at 4096 characters; leave room for the heading.
 MAX_REMARK = 4000
 MAX_CAPTION = 1024
 ALBUM_SIZE = 10  # Telegram's maximum per album
-MAX_PHOTOS = 30
+MAX_FILES = 30
 
 # Only used when KEEP_ALIVE_URL is set. Ethio Deploy's free web services
 # sleep after 30 minutes without traffic, so ping well inside that.
 KEEP_ALIVE_SECONDS = 20 * 60
 
+# ---------- Choices ----------
+EXAM, SOURCE = "Exam", "Study material"
+COMMON_COURSE = "Common Course"
+DEPARTMENTS = [COMMON_COURSE, "Software", "ITS"]
+BATCHES = ["1st", "2nd", "3rd", "4th", "5th"]
+EXAM_YEARS = [f"{y} GC" for y in range(2020, 2027)]
+EXAM_TYPES = ["Final Exam", "Mid Exam", "Assignment", "Quiz", "Other"]
+SOURCE_TYPES = ["Notes", "Slides", "Book", "Worksheet", "Other"]
+
 # ---------- States ----------
 (
+    KIND,
     PROGRAM,
     BATCH,
     SECTION,
     EXAM_YEAR,
+    EXAM_YEAR_OTHER,
     COURSE,
-    EXAM_TYPE,
-    EXAM_TYPE_OTHER,
+    TYPE,
+    TYPE_OTHER,
     TEACHER,
     CREDITS,
     REMARK_OPTION,
     REMARK_TEXT,
-    PHOTOS,
-) = range(12)
+    FILES,
+) = range(14)
+
 
 # ---------- Helpers ----------
 
@@ -84,21 +98,34 @@ def tg_len(text):
     return len(text.encode("utf-16-le")) // 2
 
 
-def button(step, value):
+def button(step, value, label=None):
     """Button tagged with its question, so stale or double taps can't answer another."""
-    return InlineKeyboardButton(value, callback_data=f"{step}:{value}")
+    return InlineKeyboardButton(label or value, callback_data=f"{step}:{value}")
+
+
+def keyboard(step, values, per_row=3):
+    rows = [values[i : i + per_row] for i in range(0, len(values), per_row)]
+    return InlineKeyboardMarkup([[button(step, v) for v in row] for row in rows])
 
 
 def choice(q):
     return q.data.split(":", 1)[1]
 
 
-async def read_field(update, label):
+def is_source(d):
+    return d.get("kind") == SOURCE
+
+
+def channel_for(d):
+    return SOURCE_CHANNEL_ID if is_source(d) else CHANNEL_ID
+
+
+async def read_text(update, label, limit=MAX_FIELD):
     """Return the stripped text, or None (after telling the user) if it is too long."""
     text = update.message.text.strip()
-    if tg_len(text) > MAX_FIELD:
+    if tg_len(text) > limit:
         await update.message.reply_text(
-            f"{label} is too long. Maximum is {MAX_FIELD} characters. Please try again:"
+            f"{label} is too long. Maximum is {limit} characters. Please try again:"
         )
         return None
     return text
@@ -111,16 +138,38 @@ def tag(text):
 
 
 def hashtags(d):
-    tags = [d.get("program"), d.get("exam_type"), d.get("course")]
-    batch = d.get("batch", "")
-    tags.append(batch if batch == COMMON_COURSE else f"Batch {batch}")
+    tags = [d.get("program"), d.get("type"), d.get("course")]
+    if d.get("batch"):
+        tags.append(f"Batch {d['batch']}")
+    if d.get("exam_year"):
+        tags.append(f"Year {d['exam_year'].split()[0]}")
     return " ".join(t for t in (tag(x) for x in tags if x) if t)
 
 
-def post_link(message_id):
+def build_caption(d, user):
+    lines = ["📚 Study Material" if is_source(d) else "📝 Exam Submission"]
+    lines.append(f"Department: {d.get('program', 'N/A')}")
+    if d.get("section"):
+        lines.append(f"Section: {d['section']}")
+    if d.get("batch"):
+        lines.append(f"Batch Year: {d['batch']}")
+    if d.get("exam_year"):
+        lines.append(f"Exam Year: {d['exam_year']}")
+    lines += [
+        f"Course: {d.get('course', 'N/A')}",
+        f"{'Material' if is_source(d) else 'Exam'} Type: {d.get('type', 'N/A')}",
+        f"Teacher: {d.get('teacher', 'N/A')}",
+    ]
+    if d.get("credits") == "Yes":
+        lines.append(f"Credits: @{user.username}" if user.username else f"Credits: {user.id}")
+    lines.append(hashtags(d))
+    return "\n".join(lines)
+
+
+def post_link(channel, message_id):
     """Public link to a channel post, if the channel has a @username."""
-    if message_id and CHANNEL_ID.startswith("@"):
-        return f"https://t.me/{CHANNEL_ID[1:]}/{message_id}"
+    if message_id and str(channel).startswith("@"):
+        return f"https://t.me/{channel[1:]}/{message_id}"
     return None
 
 
@@ -149,14 +198,16 @@ async def notify_admin(context, user, caption, d):
     who = f'<a href="tg://user?id={user.id}">{html.escape(user.full_name)}</a>'
     if user.username:
         who += f" (@{html.escape(user.username)})"
+    channel = channel_for(d)
     lines = [
-        "📥 <b>New submission</b>",
+        f"📥 <b>New {'study material' if is_source(d) else 'exam'}</b> "
+        f"posted to {html.escape(str(channel))}",
         f"From: {who}",
         f"User ID: <code>{user.id}</code>",
         f"Name shown on post: {d.get('credits', 'No')}",
-        f"Photos: {len(d.get('photos', []))}",
+        f"Files: {len(d.get('files', []))}",
     ]
-    link = post_link(d.get("post_id"))
+    link = post_link(channel, d.get("post_id"))
     if link:
         lines.append(f'<a href="{link}">Open the channel post</a>')
     details = caption
@@ -173,24 +224,29 @@ async def notify_admin(context, user, caption, d):
         logger.warning("Could not notify admin: %s", e)
 
 
-# ---------- Handlers ----------
+# ---------- Conversation ----------
+# /start -> exam or study material -> department -> section (Common Course)
+# or batch -> exam year (exams only) -> course -> type -> teacher -> credits
+# -> remark -> files -> /done
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if context.user_data:
-        logger.info(
-            "Restarting submission for user %s: previous progress cleared.",
-            update.message.from_user.id,
-        )
-        context.user_data.clear()
-    keyboard = [
+    context.user_data.clear()
+    markup = InlineKeyboardMarkup(
         [
-            button("program", "Software"),
-            button("program", "ITS"),
+            [button("kind", EXAM, f"📝 Exam → {CHANNEL_ID}")],
+            [button("kind", SOURCE, f"📚 Study material → {SOURCE_CHANNEL_ID}")],
         ]
-    ]
-    await update.message.reply_text(
-        "Choose the department of the Exam you are sending:",
-        reply_markup=InlineKeyboardMarkup(keyboard),
+    )
+    await update.message.reply_text("What are you sending?", reply_markup=markup)
+    return KIND
+
+
+async def kind_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    context.user_data["kind"] = choice(q)
+    await q.edit_message_text(
+        "Choose the department:", reply_markup=keyboard("program", DEPARTMENTS)
     )
     return PROGRAM
 
@@ -199,116 +255,106 @@ async def program_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     context.user_data["program"] = choice(q)
-    keyboard = [
-        [
-            button("batch", "1st"),
-            button("batch", "2nd"),
-        ],
-        [
-            button("batch", "3rd"),
-            button("batch", "4th"),
-            button("batch", "5th"),
-        ],
-    ]
-    if choice(q) == "Software":
-        keyboard.append([button("batch", COMMON_COURSE)])
+    if choice(q) == COMMON_COURSE:
+        await q.edit_message_text("Which section are you in? (e.g. A or 1)")
+        return SECTION
     await q.edit_message_text(
-        "Choose the BATCH Year you are on:", reply_markup=InlineKeyboardMarkup(keyboard)
+        "Choose the BATCH Year you are on:", reply_markup=keyboard("batch", BATCHES)
     )
     return BATCH
+
+
+async def ask_year_or_course(message, context):
+    """After department details: exams ask the exam year, materials go to the course."""
+    if is_source(context.user_data):
+        await message.reply_text("Input the course name:")
+        return COURSE
+    await message.reply_text(
+        "Choose the year of the exam:",
+        reply_markup=keyboard("year", EXAM_YEARS + ["Other"], per_row=4),
+    )
+    return EXAM_YEAR
 
 
 async def batch_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     context.user_data["batch"] = choice(q)
-    if choice(q) == COMMON_COURSE:
-        await q.edit_message_text("Which section is this exam from? (e.g. A or 1)")
-        return SECTION
-    await q.edit_message_text("Input the year of the exam you take (e.g. 2024):")
-    return EXAM_YEAR
+    await q.edit_message_text(f"Batch Year: {choice(q)}")
+    return await ask_year_or_course(q.message, context)
 
 
 async def section(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text.strip()
-    if tg_len(text) > MAX_SECTION:
-        await update.message.reply_text(
-            f"Section is too long. Maximum is {MAX_SECTION} characters. Please try again:"
-        )
+    text = await read_text(update, "Section", MAX_SECTION)
+    if text is None:
         return SECTION
     context.user_data["section"] = text
-    await update.message.reply_text("Input the year of the exam you take (e.g. 2024):")
-    return EXAM_YEAR
+    return await ask_year_or_course(update.message, context)
 
 
-async def exam_year(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text.strip()
-    # basic validation: numeric and reasonable length
-    if not text.isdigit() or not (1900 < int(text) < 2100):
-        await update.message.reply_text("Please enter a valid year (e.g. 2024).")
-        return EXAM_YEAR
-    context.user_data["exam_year"] = text
+async def exam_year_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if choice(q) == "Other":
+        await q.edit_message_text("Type the year of the exam in GC (e.g. 2018):")
+        return EXAM_YEAR_OTHER
+    context.user_data["exam_year"] = choice(q)
+    await q.edit_message_text(f"Exam Year: {choice(q)}\n\nInput the course name of the exam:")
+    return COURSE
+
+
+async def exam_year_other(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.strip().upper().removesuffix("GC").strip()
+    if not text.isdigit() or not (1990 <= int(text) <= 2100):
+        await update.message.reply_text("Please enter a valid year in GC (e.g. 2018).")
+        return EXAM_YEAR_OTHER
+    context.user_data["exam_year"] = f"{text} GC"
     await update.message.reply_text("Input the course name of the exam:")
     return COURSE
 
 
 async def course_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = await read_field(update, "Course name")
+    text = await read_text(update, "Course name")
     if text is None:
         return COURSE
     context.user_data["course"] = text
-    keyboard = [
-        [
-            button("type", "Final Exam"),
-            button("type", "Mid Exam"),
-        ],
-        [
-            button("type", "Assignment"),
-            button("type", "Quiz"),
-            button("type", "Other"),
-        ],
-    ]
-    await update.message.reply_text(
-        "Select the type of exam:",
-        reply_markup=InlineKeyboardMarkup(keyboard),
-    )
-    return EXAM_TYPE
+    if is_source(context.user_data):
+        prompt, options = "Select the type of material:", SOURCE_TYPES
+    else:
+        prompt, options = "Select the type of exam:", EXAM_TYPES
+    await update.message.reply_text(prompt, reply_markup=keyboard("type", options))
+    return TYPE
 
 
-async def exam_type_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def type_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     if choice(q) == "Other":
-        await q.edit_message_text(
-            f"Input the type of exam (up to {MAX_FIELD} characters):"
-        )
-        return EXAM_TYPE_OTHER
-    context.user_data["exam_type"] = choice(q)
+        await q.edit_message_text(f"Type it in (up to {MAX_FIELD} characters):")
+        return TYPE_OTHER
+    context.user_data["type"] = choice(q)
     await q.edit_message_text("Teacher's name? (if you remember, else type N/A):")
     return TEACHER
 
 
-async def exam_type_other(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = await read_field(update, "Exam type")
+async def type_other(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = await read_text(update, "Type")
     if text is None:
-        return EXAM_TYPE_OTHER
-    context.user_data["exam_type"] = text
+        return TYPE_OTHER
+    context.user_data["type"] = text
     await update.message.reply_text("Teacher's name? (if you remember, else type N/A):")
     return TEACHER
 
 
 async def teacher_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = await read_field(update, "Teacher's name")
+    text = await read_text(update, "Teacher's name")
     if text is None:
         return TEACHER
     context.user_data["teacher"] = text
-    keyboard = [
-        [button("credits", "Yes"), button("credits", "No")]
-    ]
     await update.message.reply_text(
         "Show your username on the channel post?\n"
         "(Either way, the bot admin can see who sent each submission.)",
-        reply_markup=InlineKeyboardMarkup(keyboard),
+        reply_markup=keyboard("credits", ["Yes", "No"]),
     )
     return CREDITS
 
@@ -317,16 +363,17 @@ async def credits_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     context.user_data["credits"] = choice(q)
-    keyboard = [
-        [
-            button("remark", "Add Remark"),
-            button("remark", "No Remark"),
-        ]
-    ]
     await q.edit_message_text(
-        "Do you want to add a remark?", reply_markup=InlineKeyboardMarkup(keyboard)
+        "Do you want to add a remark?",
+        reply_markup=keyboard("remark", ["Add Remark", "No Remark"]),
     )
     return REMARK_OPTION
+
+
+def files_prompt(d):
+    if is_source(d):
+        return "Send the material as photos or files (PDF, slides, ...). Send /done when finished."
+    return "Send the exam as photos (or PDF files). Send /done when finished."
 
 
 async def remark_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -337,9 +384,8 @@ async def remark_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Send your remark (up to {MAX_REMARK} characters), or /skip to continue:"
         )
         return REMARK_TEXT
-    context.user_data["photos"] = []
-    await q.edit_message_text("Send exam photos. Send /done when finished.")
-    return PHOTOS
+    await q.edit_message_text(files_prompt(context.user_data))
+    return FILES
 
 
 async def remark_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -350,68 +396,65 @@ async def remark_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return REMARK_TEXT
     context.user_data["remark"] = text
-    context.user_data["photos"] = []
-    await update.message.reply_text("Send exam photos. Send /done when finished.")
-    return PHOTOS
+    await update.message.reply_text(files_prompt(context.user_data))
+    return FILES
 
 
 async def remark_skip(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["photos"] = []
-    await update.message.reply_text("Send exam photos. Send /done when finished.")
-    return PHOTOS
+    await update.message.reply_text(files_prompt(context.user_data))
+    return FILES
 
 
-async def collect_photos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def collect_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     d = context.user_data
-    photos = d.setdefault("photos", [])
-    if len(photos) >= MAX_PHOTOS:
+    files = d.setdefault("files", [])
+    if len(files) >= MAX_FILES:
         await update.message.reply_text(
-            f"Maximum is {MAX_PHOTOS} photos, so this one was not added. "
+            f"Maximum is {MAX_FILES} files, so this one was not added. "
             "Send /done to submit, then /start again for the rest."
         )
-        return PHOTOS
-    # store highest-resolution file_id
-    photos.append(update.message.photo[-1].file_id)
-    # An album arrives as one message per photo; reply only once per album.
-    album = update.message.media_group_id
+        return FILES
+    message = update.message
+    if message.photo:  # highest resolution is last
+        files.append(("photo", message.photo[-1].file_id))
+    else:
+        files.append(("document", message.document.file_id))
+    # An album arrives as one message per item; reply only once per album.
+    album = message.media_group_id
     if album is None or album != d.get("last_album"):
-        await update.message.reply_text("Photo received. Send more or /done.")
+        await message.reply_text("Received. Send more or /done.")
     d["last_album"] = album
-    return PHOTOS
+    return FILES
 
 
-async def not_a_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def not_a_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Please send it as a photo, not as a file or text. Send /done when finished."
+        "Please send photos or files. Send /done when finished, or /cancel."
     )
-    return PHOTOS
+    return FILES
+
+
+async def send_batch(bot, channel, kind, batch, caption):
+    """Post up to 10 items of one kind; returns the first message's ID."""
+    if len(batch) == 1:  # albums need at least 2 items
+        send = bot.send_photo if kind == "photo" else bot.send_document
+        return (await send(channel, batch[0], caption=caption)).message_id
+    media_type = InputMediaPhoto if kind == "photo" else InputMediaDocument
+    media = [media_type(batch[0], caption=caption)]
+    media += [media_type(fid) for fid in batch[1:]]
+    return (await bot.send_media_group(channel, media))[0].message_id
 
 
 async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     d = context.user_data
-    # build caption
-    caption_lines = [
-        "📝 Exam Submission",
-        f"Department: {d.get('program', 'N/A')}",
-        f"Batch Year: {d.get('batch', 'N/A')}",
-    ]
-    if d.get("section"):
-        caption_lines.append(f"Section: {d['section']}")
-    caption_lines += [
-        f"Exam Year: {d.get('exam_year', 'N/A')}",
-        f"Course: {d.get('course', 'N/A')}",
-        f"Exam Type: {d.get('exam_type', 'N/A')}",
-        f"Teacher: {d.get('teacher', 'N/A')}",
-    ]
-    if d.get("credits") == "Yes":
-        user = update.message.from_user
-        user_id_or_name = f"@{user.username}" if user.username else str(user.id)
-        caption_lines.append(f"Credits: {user_id_or_name}")
-    caption_lines.append(hashtags(d))
-    caption = "\n".join(caption_lines)
+    files = d.get("files", [])
+    if not files:
+        await update.message.reply_text("Nothing received yet. " + files_prompt(d))
+        return FILES
 
-    # Telegram captions cap at 1024 chars,
-    # so overlong remarks are posted to the channel as a separate message.
+    user = update.message.from_user
+    caption = build_caption(d, user)
+    # Telegram captions cap at 1024 chars, so long remarks go in their own message.
     remark = d.get("remark", "")
     remark_separate = False
     if remark:
@@ -420,45 +463,40 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             remark_separate = True
 
-    photos = d.get("photos", [])
-    if not photos:
-        await update.message.reply_text(
-            "No photos yet. Send at least one, or /cancel to stop."
-        )
-        return PHOTOS
-
+    channel = channel_for(d)
     # Progress is saved after each post, so retrying /done after a failure
-    # continues where it stopped instead of posting duplicates.
+    # continues where it stopped instead of posting duplicates. Photos and
+    # files can't share an album, so each run of one kind is posted separately.
     try:
-        while d.get("photos_sent", 0) < len(photos):
-            sent = d.get("photos_sent", 0)
-            batch = photos[sent : sent + ALBUM_SIZE]
-            # the very first photo carries the caption
-            text = caption if sent == 0 else None
-            if len(batch) == 1:  # albums need at least 2 items
-                posted = [await context.bot.send_photo(CHANNEL_ID, batch[0], caption=text)]
-            else:
-                media = [InputMediaPhoto(batch[0], caption=text)]
-                media += [InputMediaPhoto(fid) for fid in batch[1:]]
-                posted = await context.bot.send_media_group(chat_id=CHANNEL_ID, media=media)
-            if sent == 0:
-                d["post_id"] = posted[0].message_id
-            d["photos_sent"] = sent + len(batch)
-        if remark_separate:
-            await context.bot.send_message(
-                chat_id=CHANNEL_ID, text=f"📝 Remark:\n{remark}"
+        while d.get("files_sent", 0) < len(files):
+            sent = d.get("files_sent", 0)
+            kind = files[sent][0]
+            batch = []
+            for k, fid in files[sent : sent + ALBUM_SIZE]:
+                if k != kind:
+                    break
+                batch.append(fid)
+            # the very first item carries the caption
+            first_id = await send_batch(
+                context.bot, channel, kind, batch, caption if sent == 0 else None
             )
+            if sent == 0:
+                d["post_id"] = first_id
+            d["files_sent"] = sent + len(batch)
+        if remark_separate and not d.get("remark_sent"):
+            await context.bot.send_message(channel, f"📝 Remark:\n{remark}")
+            d["remark_sent"] = True
     except Exception as e:
-        logger.exception("Failed to post submission to channel: %s", e)
+        logger.exception("Failed to post submission to %s: %s", channel, e)
         await update.message.reply_text(
             "Failed to post to the channel. Your submission is saved: wait a minute "
             "and send /done to retry, or /cancel. If it keeps failing, contact admin."
         )
-        return PHOTOS
+        return FILES
 
-    await notify_admin(context, update.message.from_user, caption, d)
+    await notify_admin(context, user, caption, d)
     context.user_data.clear()
-    logger.info("Submission posted to channel %s", CHANNEL_ID)
+    logger.info("Submission posted to channel %s", channel)
     await update.message.reply_text("Submitted successfully. Send /start to add another.")
     return ConversationHandler.END
 
@@ -470,9 +508,10 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 HELP_TEXT = (
-    "This bot collects past exams for the BITS exam bank channel.\n\n"
-    "/start - submit an exam (answer a few questions, then send photos)\n"
-    "/done - finish sending photos and submit\n"
+    "This bot collects past exams and study materials for BITS students.\n\n"
+    f"Exams are posted to {CHANNEL_ID} and study materials to {SOURCE_CHANNEL_ID}.\n\n"
+    "/start - submit something (answer a few questions, then send photos or files)\n"
+    "/done - finish sending and submit\n"
     "/skip - skip the remark\n"
     "/cancel - stop the current submission\n"
     "/help - show this message"
@@ -492,8 +531,8 @@ async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def set_commands(app):
     await app.bot.set_my_commands(
         [
-            ("start", "Submit an exam"),
-            ("done", "Finish sending photos"),
+            ("start", "Submit an exam or study material"),
+            ("done", "Finish sending files"),
             ("skip", "Skip the remark"),
             ("cancel", "Stop the current submission"),
             ("help", "How to use this bot"),
@@ -507,8 +546,8 @@ async def stale_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def unexpected(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Send /start to submit an exam. If you already started, answer the last "
-        "question (tap a button if it has them), or send /cancel to stop."
+        "Send /start to submit an exam or study material. If you already started, "
+        "answer the last question (tap a button if it has them), or send /cancel to stop."
     )
 
 
@@ -522,29 +561,30 @@ def build_app():
     # Runs first for every update, without stopping other handlers.
     app.add_handler(TypeHandler(Update, remember_admin), group=-1)
 
+    text = filters.TEXT & ~filters.COMMAND
     conv = ConversationHandler(
         entry_points=[CommandHandler("start", start)],
         states={
+            KIND: [CallbackQueryHandler(kind_choice, pattern="^kind:")],
             PROGRAM: [CallbackQueryHandler(program_choice, pattern="^program:")],
             BATCH: [CallbackQueryHandler(batch_choice, pattern="^batch:")],
-            SECTION: [MessageHandler(filters.TEXT & ~filters.COMMAND, section)],
-            EXAM_YEAR: [MessageHandler(filters.TEXT & ~filters.COMMAND, exam_year)],
-            COURSE: [MessageHandler(filters.TEXT & ~filters.COMMAND, course_name)],
-            EXAM_TYPE: [CallbackQueryHandler(exam_type_choice, pattern="^type:")],
-            EXAM_TYPE_OTHER: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, exam_type_other)
-            ],
-            TEACHER: [MessageHandler(filters.TEXT & ~filters.COMMAND, teacher_name)],
+            SECTION: [MessageHandler(text, section)],
+            EXAM_YEAR: [CallbackQueryHandler(exam_year_choice, pattern="^year:")],
+            EXAM_YEAR_OTHER: [MessageHandler(text, exam_year_other)],
+            COURSE: [MessageHandler(text, course_name)],
+            TYPE: [CallbackQueryHandler(type_choice, pattern="^type:")],
+            TYPE_OTHER: [MessageHandler(text, type_other)],
+            TEACHER: [MessageHandler(text, teacher_name)],
             CREDITS: [CallbackQueryHandler(credits_choice, pattern="^credits:")],
             REMARK_OPTION: [CallbackQueryHandler(remark_choice, pattern="^remark:")],
             REMARK_TEXT: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, remark_text),
+                MessageHandler(text, remark_text),
                 CommandHandler("skip", remark_skip),
             ],
-            PHOTOS: [
-                MessageHandler(filters.PHOTO, collect_photos),
+            FILES: [
+                MessageHandler(filters.PHOTO | filters.Document.ALL, collect_file),
                 CommandHandler("done", done),
-                MessageHandler(~filters.PHOTO & ~filters.COMMAND, not_a_photo),
+                MessageHandler(~filters.COMMAND, not_a_file),
             ],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
