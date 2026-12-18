@@ -84,11 +84,10 @@ SOURCE_TYPES = ["Notes", "Slides", "Book", "Worksheet", "Other"]
     TYPE,
     TYPE_OTHER,
     TEACHER,
-    CREDITS,
     REMARK_OPTION,
     REMARK_TEXT,
     FILES,
-) = range(14)
+) = range(13)
 
 
 # ---------- Helpers ----------
@@ -160,10 +159,13 @@ def build_caption(d, user):
         f"{'Material' if is_source(d) else 'Exam'} Type: {d.get('type', 'N/A')}",
         f"Teacher: {d.get('teacher', 'N/A')}",
     ]
-    if d.get("credits") == "Yes":
-        lines.append(f"Credits: @{user.username}" if user.username else f"Credits: {user.id}")
     lines.append(hashtags(d))
     return "\n".join(lines)
+
+
+def credit(user):
+    """Every post credits its sender on the last line."""
+    return f"Credits: @{user.username}" if user.username else f"Credits: {user.full_name}"
 
 
 def post_link(channel, message_id):
@@ -204,7 +206,6 @@ async def notify_admin(context, user, caption, d):
         f"posted to {html.escape(str(channel))}",
         f"From: {who}",
         f"User ID: <code>{user.id}</code>",
-        f"Name shown on post: {d.get('credits', 'No')}",
         f"Files: {len(d.get('files', []))}",
     ]
     link = post_link(channel, d.get("post_id"))
@@ -226,8 +227,8 @@ async def notify_admin(context, user, caption, d):
 
 # ---------- Conversation ----------
 # /start -> exam or study material -> department -> section (Common Course)
-# or batch -> exam year (exams only) -> course -> type -> teacher -> credits
-# -> remark -> files -> /done
+# or batch -> exam year (exams only) -> course -> type -> teacher
+# -> remark -> files -> /done (the sender is credited automatically)
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
@@ -352,18 +353,6 @@ async def teacher_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return TEACHER
     context.user_data["teacher"] = text
     await update.message.reply_text(
-        "Show your username on the channel post?\n"
-        "(Either way, the bot admin can see who sent each submission.)",
-        reply_markup=keyboard("credits", ["Yes", "No"]),
-    )
-    return CREDITS
-
-
-async def credits_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    context.user_data["credits"] = choice(q)
-    await q.edit_message_text(
         "Do you want to add a remark?",
         reply_markup=keyboard("remark", ["Add Remark", "No Remark"]),
     )
@@ -458,10 +447,11 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     remark = d.get("remark", "")
     remark_separate = False
     if remark:
-        if tg_len(f"{caption}\nRemark: {remark}") <= MAX_CAPTION:
+        if tg_len(f"{caption}\nRemark: {remark}\n{credit(user)}") <= MAX_CAPTION:
             caption += f"\nRemark: {remark}"
         else:
             remark_separate = True
+    caption += f"\n{credit(user)}"
 
     channel = channel_for(d)
     # Progress is saved after each post, so retrying /done after a failure
@@ -575,7 +565,6 @@ def build_app():
             TYPE: [CallbackQueryHandler(type_choice, pattern="^type:")],
             TYPE_OTHER: [MessageHandler(text, type_other)],
             TEACHER: [MessageHandler(text, teacher_name)],
-            CREDITS: [CallbackQueryHandler(credits_choice, pattern="^credits:")],
             REMARK_OPTION: [CallbackQueryHandler(remark_choice, pattern="^remark:")],
             REMARK_TEXT: [
                 MessageHandler(text, remark_text),
