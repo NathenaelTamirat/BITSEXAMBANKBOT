@@ -2,6 +2,7 @@
 import os
 import re
 import html
+import uuid
 import logging
 import threading
 import time
@@ -20,6 +21,8 @@ from telegram.ext import (
     MessageHandler,
     CallbackQueryHandler,
     ConversationHandler,
+    PicklePersistence,
+    PersistenceInput,
     TypeHandler,
     ContextTypes,
     filters,
@@ -35,6 +38,14 @@ SOURCE_CHANNEL_ID = os.getenv("SOURCE_CHANNEL_ID", "@BITSSOURCE")
 # or the bot learns it when ADMIN_USERNAME sends it any message.
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID")
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "nati_tamirat_fg").lstrip("@").lower()
+# Users who can never submit, as comma-separated IDs. Users banned with the
+# review button are also kept in DATA_FILE.
+BANNED_USER_IDS = {
+    int(x) for x in os.getenv("BANNED_USER_IDS", "").replace(" ", "").split(",") if x
+}
+# Pending reviews, bans and the admin's chat ID. Survives restarts, but
+# Ethio Deploy wipes files on every deploy.
+DATA_FILE = os.getenv("DATA_FILE", "bot_data.pickle")
 
 if not BOT_TOKEN:
     raise SystemExit("ERROR: BOT_TOKEN environment variable is not set.")
@@ -52,7 +63,6 @@ logger = logging.getLogger(__name__)
 # ---------- Limits ----------
 # Course + type + teacher must fit in Telegram's 1024-character caption.
 MAX_FIELD = 200
-MAX_SECTION = 20
 # Telegram messages stop at 4096 characters; leave room for the heading.
 MAX_REMARK = 4000
 MAX_CAPTION = 1024
@@ -67,7 +77,7 @@ KEEP_ALIVE_SECONDS = 20 * 60
 EXAM, SOURCE = "Exam", "Study material"
 COMMON_COURSE = "Common Course"
 DEPARTMENTS = [COMMON_COURSE, "Software", "ITS"]
-BATCHES = ["1st", "2nd", "3rd", "4th", "5th"]
+BATCHES = ["1st Year", "2nd Year", "3rd Year", "4th Year", "5th Year"]
 EXAM_YEARS = [f"{y} GC" for y in range(2020, 2027)]
 EXAM_TYPES = ["Final Exam", "Mid Exam", "Assignment", "Quiz", "Other"]
 SOURCE_TYPES = ["Notes", "Slides", "Book", "Worksheet", "Other"]
@@ -77,7 +87,6 @@ SOURCE_TYPES = ["Notes", "Slides", "Book", "Worksheet", "Other"]
     KIND,
     PROGRAM,
     BATCH,
-    SECTION,
     EXAM_YEAR,
     EXAM_YEAR_OTHER,
     COURSE,
@@ -87,7 +96,7 @@ SOURCE_TYPES = ["Notes", "Slides", "Book", "Worksheet", "Other"]
     REMARK_OPTION,
     REMARK_TEXT,
     FILES,
-) = range(13)
+) = range(12)
 
 
 # ---------- Helpers ----------
@@ -138,8 +147,7 @@ def tag(text):
 
 def hashtags(d):
     tags = [d.get("program"), d.get("type"), d.get("course")]
-    if d.get("batch"):
-        tags.append(f"Batch {d['batch']}")
+    tags.append(d.get("batch"))
     if d.get("exam_year"):
         tags.append(f"Year {d['exam_year'].split()[0]}")
     return " ".join(t for t in (tag(x) for x in tags if x) if t)
@@ -148,8 +156,6 @@ def hashtags(d):
 def build_caption(d, user):
     lines = ["📚 Study Material" if is_source(d) else "📝 Exam Submission"]
     lines.append(f"Department: {d.get('program', 'N/A')}")
-    if d.get("section"):
-        lines.append(f"Section: {d['section']}")
     if d.get("batch"):
         lines.append(f"Batch Year: {d['batch']}")
     if d.get("exam_year"):
@@ -188,50 +194,177 @@ async def remember_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.info("Admin chat ID learned: %s (set ADMIN_CHAT_ID to keep it)", chat.id)
 
 
-async def notify_admin(context, user, caption, d):
-    """Tell the admin who submitted what. Never blocks the submission."""
-    chat_id = ADMIN_CHAT_ID or context.bot_data.get("admin_chat_id")
-    if not chat_id:
-        logger.warning(
-            "No admin to notify: @%s must send /start to the bot, or set ADMIN_CHAT_ID.",
-            ADMIN_USERNAME,
+def admin_chat(context):
+    return ADMIN_CHAT_ID or context.bot_data.get("admin_chat_id")
+
+
+def is_admin(update, context):
+    chat = admin_chat(context)
+    return chat is not None and str(update.effective_user.id) == str(chat)
+
+
+def is_banned(context, user_id):
+    return user_id in BANNED_USER_IDS or user_id in context.bot_data.get("banned", set())
+
+
+async def send_batch(bot, chat_id, kind, batch, caption):
+    """Post up to 10 items of one kind; returns the first message's ID."""
+    if len(batch) == 1:  # albums need at least 2 items
+        send = bot.send_photo if kind == "photo" else bot.send_document
+        return (await send(chat_id, batch[0], caption=caption)).message_id
+    media_type = InputMediaPhoto if kind == "photo" else InputMediaDocument
+    media = [media_type(batch[0], caption=caption)]
+    media += [media_type(fid) for fid in batch[1:]]
+    return (await bot.send_media_group(chat_id, media))[0].message_id
+
+
+async def post_entry(bot, chat_id, entry, progress):
+    """Post a submission's files, caption and remark to chat_id.
+
+    Progress is saved in `progress` after each message, so calling again after a
+    failure continues where it stopped instead of posting duplicates. Photos and
+    files can't share an album, so each run of one kind is posted separately.
+    """
+    files = entry["files"]
+    while progress.get("files_sent", 0) < len(files):
+        sent = progress.get("files_sent", 0)
+        kind = files[sent][0]
+        batch = []
+        for k, fid in files[sent : sent + ALBUM_SIZE]:
+            if k != kind:
+                break
+            batch.append(fid)
+        # the very first item carries the caption
+        first_id = await send_batch(
+            bot, chat_id, kind, batch, entry["caption"] if sent == 0 else None
         )
-        return
-    who = f'<a href="tg://user?id={user.id}">{html.escape(user.full_name)}</a>'
-    if user.username:
-        who += f" (@{html.escape(user.username)})"
-    channel = channel_for(d)
-    lines = [
-        f"📥 <b>New {'study material' if is_source(d) else 'exam'}</b> "
-        f"posted to {html.escape(str(channel))}",
-        f"From: {who}",
-        f"User ID: <code>{user.id}</code>",
-        f"Files: {len(d.get('files', []))}",
-    ]
-    link = post_link(channel, d.get("post_id"))
-    if link:
-        lines.append(f'<a href="{link}">Open the channel post</a>')
-    details = caption
-    if d.get("remark") and d["remark"] not in caption:
-        details += "\nRemark: " + d["remark"]
-    if tg_len(details) > 3000:
-        details = details[:3000] + "…"
-    lines += ["", html.escape(details)]
+        if sent == 0:
+            progress["post_id"] = first_id
+        progress["files_sent"] = sent + len(batch)
+    if entry["remark_separate"] and not progress.get("remark_sent"):
+        await bot.send_message(chat_id, f"📝 Remark:\n{entry['remark']}")
+        progress["remark_sent"] = True
+
+
+def review_card(entry):
+    who = f'<a href="tg://user?id={entry["user_id"]}">{html.escape(entry["name"])}</a>'
+    if entry["username"]:
+        who += f" (@{html.escape(entry['username'])})"
+    return (
+        f"🕵️ <b>Review: new {entry['kind'].lower()} for "
+        f"{html.escape(str(entry['channel']))}</b>\n"
+        f"From: {who}\n"
+        f"User ID: <code>{entry['user_id']}</code>\n"
+        f"Files: {len(entry['files'])}\n\n"
+        "The post above is exactly what will be published."
+    )
+
+
+async def send_review(bot, chat_id, sid, entry):
+    """Show the admin the post as it will appear, with approve/reject buttons."""
+    await post_entry(bot, chat_id, entry, {})
+    buttons = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Approve", callback_data=f"review:approve:{sid}"),
+                InlineKeyboardButton("❌ Reject", callback_data=f"review:reject:{sid}"),
+            ],
+            [InlineKeyboardButton("🚫 Reject and ban user", callback_data=f"review:ban:{sid}")],
+        ]
+    )
+    await bot.send_message(chat_id, review_card(entry), parse_mode="HTML", reply_markup=buttons)
+
+
+async def tell_user(bot, user_id, text):
     try:
-        await context.bot.send_message(
-            chat_id, "\n".join(lines), parse_mode="HTML", disable_web_page_preview=True
+        await bot.send_message(user_id, text, disable_web_page_preview=True)
+    except Exception as e:  # e.g. they blocked the bot
+        logger.info("Could not message user %s: %s", user_id, e)
+
+
+async def on_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin(update, context):
+        await q.answer("Only the admin can review submissions.", show_alert=True)
+        return
+    _, action, sid = q.data.split(":", 2)
+    pending = context.bot_data.setdefault("pending", {})
+    entry = pending.get(sid)
+    if entry is None:
+        await q.answer("Already handled, or lost when the bot was redeployed.", show_alert=True)
+        await q.edit_message_reply_markup(None)
+        return
+
+    if action == "approve":
+        try:
+            await post_entry(context.bot, entry["channel"], entry, entry)
+        except Exception as e:
+            logger.exception("Failed to post approved submission %s", sid)
+            await q.answer(f"Posting failed: {e}. Tap Approve to retry.", show_alert=True)
+            return
+        link = post_link(entry["channel"], entry.get("post_id"))
+        result = "✅ Approved and posted"
+        if link:
+            result += f': <a href="{link}">open post</a>'
+        await tell_user(
+            context.bot,
+            entry["user_id"],
+            "✅ Your submission was approved and posted." + (f"\n{link}" if link else ""),
         )
-    except Exception as e:
-        logger.warning("Could not notify admin: %s", e)
+    else:
+        result = "❌ Rejected"
+        if action == "ban":
+            context.bot_data.setdefault("banned", set()).add(entry["user_id"])
+            result = "🚫 Rejected, and the user is banned"
+            logger.info("Banned user %s", entry["user_id"])
+        await tell_user(context.bot, entry["user_id"], "❌ Your submission was not approved.")
+
+    del pending[sid]
+    await q.answer()
+    await q.edit_message_text(
+        f"{q.message.text_html}\n\n<b>{result}</b>",
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
+
+
+async def pending_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin: show every submission still waiting for review."""
+    if not is_admin(update, context):
+        return await unexpected(update, context)
+    pending = context.bot_data.get("pending", {})
+    if not pending:
+        await update.message.reply_text("No submissions are waiting for review.")
+        return
+    await update.message.reply_text(f"{len(pending)} waiting for review:")
+    for sid, entry in list(pending.items()):
+        await send_review(context.bot, update.effective_chat.id, sid, entry)
+
+
+async def unban_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin: /unban <user id>"""
+    if not is_admin(update, context):
+        return await unexpected(update, context)
+    try:
+        user_id = int(context.args[0])
+    except (IndexError, ValueError):
+        await update.message.reply_text("Usage: /unban <user id>")
+        return
+    context.bot_data.setdefault("banned", set()).discard(user_id)
+    note = " (also remove them from BANNED_USER_IDS)" if user_id in BANNED_USER_IDS else ""
+    await update.message.reply_text(f"Unbanned {user_id}{note}.")
 
 
 # ---------- Conversation ----------
-# /start -> exam or study material -> department -> section (Common Course)
-# or batch -> exam year (exams only) -> course -> type -> teacher
+# /start -> exam or study material -> department -> batch year
+# -> exam year (exams only) -> course -> type -> teacher
 # -> remark -> files -> /done (the sender is credited automatically)
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
+    if is_banned(context, update.effective_user.id):
+        await update.message.reply_text("You are not allowed to submit to this bot.")
+        return ConversationHandler.END
     markup = InlineKeyboardMarkup(
         [
             [button("kind", EXAM, f"📝 Exam → {CHANNEL_ID}")],
@@ -256,11 +389,8 @@ async def program_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     context.user_data["program"] = choice(q)
-    if choice(q) == COMMON_COURSE:
-        await q.edit_message_text("Which section are you in? (e.g. A or 1)")
-        return SECTION
     await q.edit_message_text(
-        "Choose the BATCH Year you are on:", reply_markup=keyboard("batch", BATCHES)
+        "Choose the batch year you are on:", reply_markup=keyboard("batch", BATCHES)
     )
     return BATCH
 
@@ -283,14 +413,6 @@ async def batch_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["batch"] = choice(q)
     await q.edit_message_text(f"Batch Year: {choice(q)}")
     return await ask_year_or_course(q.message, context)
-
-
-async def section(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = await read_text(update, "Section", MAX_SECTION)
-    if text is None:
-        return SECTION
-    context.user_data["section"] = text
-    return await ask_year_or_course(update.message, context)
 
 
 async def exam_year_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -423,17 +545,6 @@ async def not_a_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return FILES
 
 
-async def send_batch(bot, channel, kind, batch, caption):
-    """Post up to 10 items of one kind; returns the first message's ID."""
-    if len(batch) == 1:  # albums need at least 2 items
-        send = bot.send_photo if kind == "photo" else bot.send_document
-        return (await send(channel, batch[0], caption=caption)).message_id
-    media_type = InputMediaPhoto if kind == "photo" else InputMediaDocument
-    media = [media_type(batch[0], caption=caption)]
-    media += [media_type(fid) for fid in batch[1:]]
-    return (await bot.send_media_group(channel, media))[0].message_id
-
-
 async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     d = context.user_data
     files = d.get("files", [])
@@ -453,41 +564,38 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
             remark_separate = True
     caption += f"\n{credit(user)}"
 
-    channel = channel_for(d)
-    # Progress is saved after each post, so retrying /done after a failure
-    # continues where it stopped instead of posting duplicates. Photos and
-    # files can't share an album, so each run of one kind is posted separately.
-    try:
-        while d.get("files_sent", 0) < len(files):
-            sent = d.get("files_sent", 0)
-            kind = files[sent][0]
-            batch = []
-            for k, fid in files[sent : sent + ALBUM_SIZE]:
-                if k != kind:
-                    break
-                batch.append(fid)
-            # the very first item carries the caption
-            first_id = await send_batch(
-                context.bot, channel, kind, batch, caption if sent == 0 else None
-            )
-            if sent == 0:
-                d["post_id"] = first_id
-            d["files_sent"] = sent + len(batch)
-        if remark_separate and not d.get("remark_sent"):
-            await context.bot.send_message(channel, f"📝 Remark:\n{remark}")
-            d["remark_sent"] = True
-    except Exception as e:
-        logger.exception("Failed to post submission to %s: %s", channel, e)
-        await update.message.reply_text(
-            "Failed to post to the channel. Your submission is saved: wait a minute "
-            "and send /done to retry, or /cancel. If it keeps failing, contact admin."
-        )
-        return FILES
-
-    await notify_admin(context, user, caption, d)
+    sid = uuid.uuid4().hex[:12]
+    entry = {
+        "kind": d["kind"],
+        "channel": channel_for(d),
+        "caption": caption,
+        "remark": remark,
+        "remark_separate": remark_separate,
+        "files": files,
+        "user_id": user.id,
+        "name": user.full_name,
+        "username": user.username,
+    }
+    context.bot_data.setdefault("pending", {})[sid] = entry
     context.user_data.clear()
-    logger.info("Submission posted to channel %s", channel)
-    await update.message.reply_text("Submitted successfully. Send /start to add another.")
+    logger.info("Submission %s from user %s queued for review", sid, user.id)
+    await update.message.reply_text(
+        "Thanks! Your submission was sent to the admin for review. "
+        "You'll get a message here when it's posted. Send /start to add another."
+    )
+
+    admin = admin_chat(context)
+    if not admin:
+        logger.warning(
+            "No admin to review %s: @%s must send /start to the bot, or set ADMIN_CHAT_ID.",
+            sid,
+            ADMIN_USERNAME,
+        )
+        return ConversationHandler.END
+    try:
+        await send_review(context.bot, admin, sid, entry)
+    except Exception as e:
+        logger.warning("Could not send review %s to admin (use /pending): %s", sid, e)
     return ConversationHandler.END
 
 
@@ -499,7 +607,8 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 HELP_TEXT = (
     "This bot collects past exams and study materials for BITS students.\n\n"
-    f"Exams are posted to {CHANNEL_ID} and study materials to {SOURCE_CHANNEL_ID}.\n\n"
+    f"Exams are posted to {CHANNEL_ID} and study materials to {SOURCE_CHANNEL_ID}, "
+    "after an admin reviews them.\n\n"
     "/start - submit something (answer a few questions, then send photos or files)\n"
     "/done - finish sending and submit\n"
     "/skip - skip the remark\n"
@@ -547,7 +656,18 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 # ---------- Main ----------
 def build_app():
-    app = ApplicationBuilder().token(BOT_TOKEN).post_init(set_commands).build()
+    persistence = PicklePersistence(
+        DATA_FILE,
+        store_data=PersistenceInput(user_data=False, chat_data=False, callback_data=False),
+        update_interval=30,
+    )
+    app = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .persistence(persistence)
+        .post_init(set_commands)
+        .build()
+    )
     # Runs first for every update, without stopping other handlers.
     app.add_handler(TypeHandler(Update, remember_admin), group=-1)
 
@@ -558,7 +678,6 @@ def build_app():
             KIND: [CallbackQueryHandler(kind_choice, pattern="^kind:")],
             PROGRAM: [CallbackQueryHandler(program_choice, pattern="^program:")],
             BATCH: [CallbackQueryHandler(batch_choice, pattern="^batch:")],
-            SECTION: [MessageHandler(text, section)],
             EXAM_YEAR: [CallbackQueryHandler(exam_year_choice, pattern="^year:")],
             EXAM_YEAR_OTHER: [MessageHandler(text, exam_year_other)],
             COURSE: [MessageHandler(text, course_name)],
@@ -585,6 +704,9 @@ def build_app():
     # Anything the conversation didn't accept ends up here.
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("myid", my_id))
+    app.add_handler(CommandHandler("pending", pending_command))
+    app.add_handler(CommandHandler("unban", unban_command))
+    app.add_handler(CallbackQueryHandler(on_review, pattern="^review:"))
     app.add_handler(CallbackQueryHandler(stale_button))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE, unexpected))
     app.add_error_handler(on_error)

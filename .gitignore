@@ -7,3 +7,6 @@ __pycache__/
 # macOS
 .DS_Store
 *.log
+
+# Bot state (pending reviews, bans)
+bot_data.pickle
