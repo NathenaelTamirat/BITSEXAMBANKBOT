@@ -36,8 +36,14 @@ SOURCE_CHANNEL_ID = os.getenv("SOURCE_CHANNEL_ID", "@BITSSOURCE")
 # Who gets a private message for every submission. Bots can't message a
 # username, only a chat ID: set ADMIN_CHAT_ID (send /myid to the bot to get it),
 # or the bot learns it when ADMIN_USERNAME sends it any message.
-ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID")
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "nati_tamirat_fg").lstrip("@").lower()
+ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "").strip()
+if ADMIN_CHAT_ID and not ADMIN_CHAT_ID.lstrip("-").isdigit():
+    # A username was given (e.g. @name): bots can't message usernames, so
+    # treat it as the admin's username and learn the ID when they message us.
+    ADMIN_USERNAME = ADMIN_CHAT_ID.lstrip("@").lower()
+    ADMIN_CHAT_ID = ""
+ADMIN_CHAT_ID = int(ADMIN_CHAT_ID) if ADMIN_CHAT_ID else None
 # Users who can never submit, as comma-separated IDs. Users banned with the
 # "Delete and ban" button are also kept in DATA_FILE.
 BANNED_USER_IDS = {
@@ -193,6 +199,12 @@ async def remember_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ) != chat.id:
         context.bot_data["admin_chat_id"] = chat.id
         logger.info("Admin chat ID learned: %s (set ADMIN_CHAT_ID to keep it)", chat.id)
+        await context.bot.send_message(
+            chat.id,
+            "✅ Admin alerts are on: I'll message you here about every new post.\n\n"
+            f"Your chat ID is {chat.id}. Save it as ADMIN_CHAT_ID in Ethio Deploy, "
+            "or I'll forget it on the next deploy and you'll need to message me again.",
+        )
 
 
 def admin_chat(context):
@@ -791,6 +803,10 @@ def start_keep_alive():
 def main():
     start_health_check_server()
     start_keep_alive()
+    if ADMIN_CHAT_ID:
+        logger.info("Admin alerts go to chat %s", ADMIN_CHAT_ID)
+    else:
+        logger.info("Admin alerts start once @%s messages the bot", ADMIN_USERNAME)
     logger.info("Bot starting polling.")
     build_app().run_polling(
         timeout=50,  # long polls: far fewer requests while idle
